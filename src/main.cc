@@ -300,6 +300,9 @@ int main(int /*argc*/, char** /*argv*/) {
         // ── Title input ───────────────────────────────────────────────
         auto title_input = std::make_shared<TextInputWidget>(*ed_title);
         title_input->setPlaceholder("Note title…");
+        // A new note: start typing its title straight away (focus stayed on
+        // the "+ New Note" button, and keys went nowhere).
+        if (*ed_id == 0) title_input->setAutofocus(true);
         title_input->setFixedSize(0.0f, 44);
         title_input->setPadding(12);
         title_input->setBackgroundColor(Color{0.12f, 0.12f, 0.12f, 1.0f});
