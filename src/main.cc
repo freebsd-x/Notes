@@ -7,7 +7,7 @@
 // Features:
 //   • Notes sorted: pinned first, then by last-modified descending
 //   • Search filters list in real time (server-side substring on title+body)
-//   • Editor: title, body (up to 164 chars), color label (5 options), pin toggle
+//   • Editor: title, body (up to 163 chars), color label (5 options), pin toggle
 //   • Save button commits via Add or Update opcode
 //   • Delete button removes the current note
 //   • NoteChanged broadcast keeps list live across app instances
@@ -84,6 +84,9 @@ static constexpr ColorDef kColors[5] = {
     std::strftime(buf, sizeof(buf), "%b %d, %Y  %H:%M", tm);
     return buf;
 }
+
+// What fits in NoteEntry::body_ (it keeps a terminating NUL).
+static constexpr size_t kBodyLimit = sizeof(NoteEntry::body_) - 1;
 
 // First non-empty line of body for list preview (up to 50 chars).
 static std::string bodyPreview(const std::string& body) {
@@ -320,14 +323,22 @@ int main(int /*argc*/, char** /*argv*/) {
 
         // ── Body input (multi-line) ───────────────────────────────────
         auto body_input = std::make_shared<MultilineTextInputWidget>(*ed_body);
+        // Live count; beyond the limit it says what Save will do, and Save takes
+        // the part that fits (the note travels in one fixed-size message).
+        auto char_count = std::make_shared<TextWidget>("", 11.0f);
+        auto show_count = [char_count](size_t n) {
+            const bool over = n > kBodyLimit;
+            char_count->setText(std::to_string(n) + " / " + std::to_string(kBodyLimit) + " chars" +
+                                (over ? " - the rest won't be saved" : ""));
+            char_count->setColor(over ? Color{0.95f, 0.45f, 0.35f, 1.0f} : Color{0.5f, 0.5f, 0.5f, 1.0f});
+        };
+        show_count(ed_body->size());
         body_input->setPlaceholder("Start writing…");
         body_input->setPadding(14);
         body_input->setBackgroundColor(Color{0.10f, 0.10f, 0.10f, 1.0f});
-        body_input->setOnChanged([ed_body](const std::string& t) {
-            // Enforce 164-char protocol limit
-            if (t.size() <= 164) {
-                *ed_body = t;
-            }
+        body_input->setOnChanged([ed_body, show_count](const std::string& t) {
+            *ed_body = t;
+            show_count(t.size());
         });
 
         auto body_scroll = std::make_shared<ScrollViewWidget>(body_input);
@@ -343,9 +354,6 @@ int main(int /*argc*/, char** /*argv*/) {
         footer->setCrossAxisAlignment(CrossAxisAlignment::Center);
         rp->addChild(footer);
 
-        auto char_count = std::make_shared<TextWidget>(
-            std::to_string(ed_body->size()) + " / 164 chars", 11.0f);
-        char_count->setColor(0.5f, 0.5f, 0.5f, 1.0f);
         footer->addChild(char_count);
     };
 
@@ -449,9 +457,14 @@ int main(int /*argc*/, char** /*argv*/) {
     };
 
     // ══ LOAD PAGE LAMBDA ═══════════════════════════════════════════════
+    // A list being fetched page by page when a newer one starts is abandoned:
+    // both would add to `notes`, showing every note twice.
+    auto load_gen = std::make_shared<uint32_t>(0);
     *load_page = [=](uint32_t page) {
         auto* xbus = XApplication::getBus();
         if (!xbus) return;
+        if (page == 0) { ++*load_gen; notes->clear(); }
+        const uint32_t gen = *load_gen;
 
         if (search_query->empty()) {
             NotesPageRequest req{};
@@ -459,7 +472,8 @@ int main(int /*argc*/, char** /*argv*/) {
             xbus->Call("com.freebsdx.Notes",
                        static_cast<uint32_t>(NotesOpcode::List),
                        {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
-                       [notes, rebuild_list, load_page](const XBusMessage& resp) {
+                       [notes, rebuild_list, load_page, load_gen, gen](const XBusMessage& resp) {
+                           if (gen != *load_gen) return;
                            NotesListPage lp{};
                            std::memcpy(&lp, resp.payload_, sizeof(lp));
                            if (lp.count_ > 0) notes->push_back(fromEntry(lp.entry_));
@@ -473,7 +487,8 @@ int main(int /*argc*/, char** /*argv*/) {
             xbus->Call("com.freebsdx.Notes",
                        static_cast<uint32_t>(NotesOpcode::Search),
                        {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
-                       [notes, rebuild_list, load_page](const XBusMessage& resp) {
+                       [notes, rebuild_list, load_page, load_gen, gen](const XBusMessage& resp) {
+                           if (gen != *load_gen) return;
                            NotesListPage lp{};
                            std::memcpy(&lp, resp.payload_, sizeof(lp));
                            if (lp.count_ > 0) notes->push_back(fromEntry(lp.entry_));
@@ -491,7 +506,6 @@ int main(int /*argc*/, char** /*argv*/) {
             xbus.OnBroadcast([=](const XBusMessage& bcast) {
                 if (std::strcmp(bcast.service_name_, "com.freebsdx.Notes") == 0 &&
                     bcast.opcode_ == static_cast<uint32_t>(NotesOpcode::NoteChanged)) {
-                    notes->clear();
                     if (*load_page) (*load_page)(0);
                 }
             });
