@@ -130,10 +130,11 @@ int main(int /*argc*/, char** /*argv*/) {
 
     // ── Root layout: flex row ─────────────────────────────────────────
     auto root_row = std::make_shared<FlexRow>();
-    root_row->setFixedSize(780, 560);
+    root_row->setCrossAxisAlignment(CrossAxisAlignment::Stretch);   // fills the window
 
     // ══ LEFT PANEL ════════════════════════════════════════════════════
     auto left = std::make_shared<FlexColumn>();
+    left->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
     left->setFixedSize(240, 0.0f);
     left->setPadding(12);
     left->setGap(8);
@@ -159,6 +160,7 @@ int main(int /*argc*/, char** /*argv*/) {
 
     // Note list scroll
     auto list_column = std::make_shared<FlexColumn>();
+    list_column->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
     list_column->setGap(3);
     *list_col = list_column;
 
@@ -177,6 +179,7 @@ int main(int /*argc*/, char** /*argv*/) {
 
     // ══ RIGHT PANEL ═══════════════════════════════════════════════════
     auto right = std::make_shared<FlexColumn>();
+    right->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
     right->setFlexGrow(1.0f);
     right->setBackgroundColor(Color{0.10f, 0.10f, 0.10f, 1.0f});
     root_row->addChild(right);
