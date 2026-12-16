@@ -84,8 +84,13 @@ public:
         return root;
     }
 
-    void start(XBusClient& xbus) {
+    void start(XBusClient& xbus, const std::string& what) {
         XApplication::setTitle("Notes");
+        const auto show = [this](const std::string& w) {            // "note:12"
+            if (w.starts_with("note:")) get(static_cast<uint32_t>(personal::intOr(std::string_view(w).substr(5), 1, UINT32_MAX, 0)));
+        };
+        XApplication::setOnOpen(show);
+        show(what);
         XApplication::setOnShortcut([this](const InputMessage& e) {
             if (!Print::isShortcut(static_cast<int>(e.type_), e.value_a_, e.value_b_, static_cast<int>(e.modifiers_))) return false;
             print();
@@ -440,9 +445,11 @@ private:
 
 }  // namespace
 
-int main(int, char**) {
+int main(int argc, char** argv) {
+    std::string open;                                   // --open <what>: from a notification or the search
+    for (int i = 1; i + 1 < argc; ++i) if (std::strcmp(argv[i], "--open") == 0) open = argv[i + 1];
     static Notes notes;
     auto root = notes.build();
     XApplication::setOnCloseRequest([] { notes.close(); });
-    return XApplication::Run(root, "/tmp/freebsdx.sock", false, false, [](XBusClient& xbus) { notes.start(xbus); });
+    return XApplication::Run(root, "/tmp/freebsdx.sock", false, false, [open](XBusClient& xbus) { notes.start(xbus, open); });
 }
