@@ -1,74 +1,42 @@
-// Notes.xapp — Quick-note scratchpad for FreeBSD-X
+// Notes.xapp — the user's notes.
 //
-// Layout:
-//   Left panel (240px):  search bar + note list + "+ New Note" button
-//   Right panel (flex):  note editor (title, color, body) or empty state
+// Left: a search over everything in them, the notes (pinned first, then the last changed),
+// "+ New Note". Right: the one that's open: title, colour, pin, text of any practical length.
 //
-// Features:
-//   • Notes sorted: pinned first, then by last-modified descending
-//   • Search filters list in real time (server-side substring on title+body)
-//   • Editor: title, body (up to 163 chars), color label (5 options), pin toggle
-//   • Save button commits via Add or Update opcode
-//   • Delete button removes the current note
-//   • NoteChanged broadcast keeps list live across app instances
+// There's nothing to save: what's typed is written a moment after the typing stops, when
+// another note is opened and before the window closes. The compositor keeps the notes
+// (com.freebsdx.Notes), so the app needs no files.
 
 #include "xkit/widget.h"
 #include "xkit/application.h"
+#include "xkit/dialog.h"
 #include "xkit/print.h"
+#include "xkit/text_call.h"
 #include "xkit/xbus_client.h"
+#include "shared/personal_data.h"
 #include "shared/protocol.h"
-#include <memory>
-#include <string>
-#include <vector>
+#include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <ctime>
 #include <functional>
-#include <algorithm>
-#include <sstream>
+#include <memory>
+#include <string>
+#include <vector>
 
 using namespace fbx::xkit;
 using namespace fbx::shared;
+using personal::Note;
 
-// ── Local note model ──────────────────────────────────────────────────────────
+namespace {
 
-struct LocalNote {
-    uint32_t    id{};
-    uint32_t    created{};
-    uint32_t    modified{};
-    bool        pinned{false};
-    uint8_t     color{0};
-    std::string title;
-    std::string body;
-};
+constexpr const char* kService = "com.freebsdx.Notes";
+using Clock = std::chrono::steady_clock;
+constexpr auto kPause = std::chrono::milliseconds(800);     // without typing, then it's saved
+constexpr auto kAgain = std::chrono::seconds(5);            // after it couldn't be
 
-static LocalNote fromEntry(const NoteEntry& e) {
-    LocalNote n;
-    n.id       = e.id_;
-    n.created  = e.created_;
-    n.modified = e.modified_;
-    n.pinned   = e.pinned_ != 0;
-    n.color    = e.color_;
-    n.title    = e.title_;
-    n.body     = e.body_;
-    return n;
-}
-
-[[maybe_unused]] static void toEntry(NoteEntry& e, const LocalNote& n) {
-    std::memset(&e, 0, sizeof(e));
-    e.id_       = n.id;
-    e.created_  = n.created;
-    e.modified_ = n.modified;
-    e.pinned_   = n.pinned ? 1 : 0;
-    e.color_    = n.color;
-    std::strncpy(e.title_, n.title.c_str(), sizeof(e.title_) - 1);
-    std::strncpy(e.body_,  n.body.c_str(),  sizeof(e.body_)  - 1);
-}
-
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
-// Color accent backgrounds for the 5 label options.
 struct ColorDef { float r, g, b; const char* name; };
-static constexpr ColorDef kColors[5] = {
+constexpr ColorDef kColors[5] = {
     {0.32f, 0.32f, 0.32f, "Default"},
     {0.78f, 0.70f, 0.08f, "Yellow" },
     {0.18f, 0.62f, 0.28f, "Green"  },
@@ -76,462 +44,405 @@ static constexpr ColorDef kColors[5] = {
     {0.84f, 0.22f, 0.50f, "Pink"   },
 };
 
-[[maybe_unused]] static std::string formatTimestamp(uint32_t ts) {
-    if (ts == 0) return "";
-    std::time_t t = static_cast<std::time_t>(ts);
-    char buf[32];
-    std::tm* tm = std::localtime(&t);
-    if (!tm) return "";
-    std::strftime(buf, sizeof(buf), "%b %d, %Y  %H:%M", tm);
+std::string when(uint32_t ts) {
+    const std::time_t t = ts;
+    std::tm tm{};
+    char buf[40] = "";
+    if (ts && ::localtime_r(&t, &tm)) std::strftime(buf, sizeof(buf), "%b %d, %Y  %H:%M", &tm);
     return buf;
 }
 
-// What fits in NoteEntry::body_ (it keeps a terminating NUL).
-static constexpr size_t kBodyLimit = sizeof(NoteEntry::body_) - 1;
-
-// First non-empty line of body for list preview (up to 50 chars).
-static std::string bodyPreview(const std::string& body) {
-    std::string first;
-    for (char c : body) {
-        if (c == '\n') break;
-        first += c;
-    }
-    if (first.size() > 50) first = first.substr(0, 47) + "…";
-    return first;
+std::string counted(const std::string& text) {
+    size_t n = 0;
+    for (const char c : text) n += (static_cast<unsigned char>(c) & 0xC0) != 0x80;
+    std::string s = std::to_string(n);
+    for (size_t at = s.size(); at > 3;) s.insert(at -= 3, ",");
+    return s + (n == 1 ? " character" : " characters");
 }
 
-// ── App ───────────────────────────────────────────────────────────────────────
+// A note being written, or still on its way to the disk after another was opened.
+struct Doc {
+    Note note;
+    bool dirty = false, saving = false, failed = false;
+    Clock::time_point changed{};
+};
+using DocPtr = std::shared_ptr<Doc>;
 
-int main(int /*argc*/, char** /*argv*/) {
+class Notes {
+public:
+    std::shared_ptr<Widget> build() {
+        auto root = std::make_shared<FlexRow>();
+        root->setCrossAxisAlignment(CrossAxisAlignment::Stretch);   // fills the window
+        root->addChild(buildLeft());
 
-    // ── Shared state ─────────────────────────────────────────────────────────
-    auto notes        = std::make_shared<std::vector<LocalNote>>();
-    auto selected_id  = std::make_shared<uint32_t>(0);
-    auto search_query = std::make_shared<std::string>("");
+        right_ = std::make_shared<FlexColumn>();
+        right_->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+        right_->setFlexGrow(1.0f);
+        right_->setBackgroundColor(Color{0.10f, 0.10f, 0.10f, 1.0f});
+        root->addChild(right_);
+        showNone();
+        return root;
+    }
 
-    // Editor state (for the currently open note, before Save)
-    auto ed_id     = std::make_shared<uint32_t>(0);    // 0 = unsaved new note
-    auto ed_title  = std::make_shared<std::string>("");
-    auto ed_body   = std::make_shared<std::string>("");
-    auto ed_pinned = std::make_shared<bool>(false);
-    auto ed_color  = std::make_shared<uint8_t>(0);
-
-    auto print_note = [ed_title, ed_body]() {
-        if (ed_title->empty() && ed_body->empty()) return;
-        const std::string name = ed_title->empty() ? "Note" : *ed_title;
-        Print::document(name, {}, [name, body = *ed_body](const Print::Job& job, std::string& error) {
-            return textPdf(name, body, job.paper, job.range, false, error);
+    void start(XBusClient& xbus) {
+        XApplication::setTitle("Notes");
+        XApplication::setOnShortcut([this](const InputMessage& e) {
+            if (!Print::isShortcut(static_cast<int>(e.type_), e.value_a_, e.value_b_, static_cast<int>(e.modifiers_))) return false;
+            print();
+            return true;
         });
-    };
-
-    // Widget forward declarations
-    auto list_col    = std::make_shared<std::shared_ptr<Widget>>();
-    auto right_pane  = std::make_shared<std::shared_ptr<Widget>>();
-    auto editor_col  = std::make_shared<std::shared_ptr<Widget>>();
-    auto empty_label = std::make_shared<std::shared_ptr<Widget>>();
-
-    // Rebuild lambdas — forward-declared
-    auto rebuild_list  = std::make_shared<std::function<void()>>();
-    auto load_page     = std::make_shared<std::function<void(uint32_t)>>();
-    auto open_note     = std::make_shared<std::function<void(uint32_t)>>();
-    auto new_note      = std::make_shared<std::function<void()>>();
-    auto rebuild_editor= std::make_shared<std::function<void()>>();
-
-    // ── Root layout: flex row ─────────────────────────────────────────
-    auto root_row = std::make_shared<FlexRow>();
-    root_row->setCrossAxisAlignment(CrossAxisAlignment::Stretch);   // fills the window
-
-    // ══ LEFT PANEL ════════════════════════════════════════════════════
-    auto left = std::make_shared<FlexColumn>();
-    left->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
-    left->setFixedSize(240, 0.0f);
-    left->setPadding(12);
-    left->setGap(8);
-    left->setBackgroundColor(Color{0.12f, 0.12f, 0.12f, 1.0f});
-    root_row->addChild(left);
-
-    // "Notes" header
-    auto header_label = std::make_shared<TextWidget>("Notes", 18.0f);
-    header_label->setFontWeight(700);
-    header_label->setColor(1.0f, 1.0f, 1.0f, 1.0f);
-    left->addChild(header_label);
-
-    // Search bar
-    auto search_input = std::make_shared<TextInputWidget>("");
-    search_input->setPlaceholder("Search…");
-    search_input->setFixedSize(0.0f, 30);
-    search_input->setOnChanged([search_query, load_page, notes](const std::string& q) {
-        *search_query = q;
-        notes->clear();
-        if (*load_page) (*load_page)(0);
-    });
-    left->addChild(search_input);
-
-    // Note list scroll
-    auto list_column = std::make_shared<FlexColumn>();
-    list_column->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
-    list_column->setGap(3);
-    *list_col = list_column;
-
-    auto list_scroll = std::make_shared<ScrollViewWidget>(list_column);
-    list_scroll->setFlexGrow(1.0f);
-    left->addChild(list_scroll);
-
-    // "+ New Note" button
-    auto new_btn = std::make_shared<ButtonWidget>("+ New Note");
-    new_btn->setFixedSize(0.0f, 34);
-    new_btn->setBackgroundColor(Color{0.18f, 0.48f, 0.88f, 1.0f});
-    new_btn->onClick([new_note]() {
-        if (*new_note) (*new_note)();
-    });
-    left->addChild(new_btn);
-
-    // ══ RIGHT PANEL ═══════════════════════════════════════════════════
-    auto right = std::make_shared<FlexColumn>();
-    right->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
-    right->setFlexGrow(1.0f);
-    right->setBackgroundColor(Color{0.10f, 0.10f, 0.10f, 1.0f});
-    root_row->addChild(right);
-    *right_pane = right;
-
-    // Empty state placeholder
-    auto empty_lbl = std::make_shared<TextWidget>("Select a note or create a new one", 14.0f);
-    empty_lbl->setColor(0.45f, 0.45f, 0.45f, 1.0f);
-    empty_lbl->setPadding(40);
-    right->addChild(empty_lbl);
-    *empty_label = empty_lbl;
-
-    // ══ REBUILD EDITOR ════════════════════════════════════════════════
-    // Rebuilds the right panel for the current ed_* state.
-    *rebuild_editor = [=]() {
-        auto rp = std::static_pointer_cast<FlexColumn>(*right_pane);
-        if (!rp) return;
-        rp->clearChildren();
-
-        // ── Editor header bar ─────────────────────────────────────────
-        auto hdr = std::make_shared<FlexRow>();
-        hdr->setFixedSize(0.0f, 44);
-        hdr->setPadding(8);
-        hdr->setGap(8);
-        hdr->setBackgroundColor(Color{0.14f, 0.14f, 0.14f, 1.0f});
-        hdr->setCrossAxisAlignment(CrossAxisAlignment::Center);
-        rp->addChild(hdr);
-
-        // Pin toggle
-        auto pin_btn = std::make_shared<ButtonWidget>(*ed_pinned ? "📌 Pinned" : "Pin");
-        pin_btn->setFixedSize(72, 28);
-        if (*ed_pinned)
-            pin_btn->setBackgroundColor(Color{0.78f, 0.55f, 0.08f, 1.0f});
-        else
-            pin_btn->setBackgroundColor(Color{0.25f, 0.25f, 0.25f, 1.0f});
-        pin_btn->onClick([ed_pinned, rebuild_editor]() {
-            *ed_pinned = !*ed_pinned;
-            if (*rebuild_editor) (*rebuild_editor)();
+        XApplication::setOnFrame([this] { saveWhatsDue(); });
+        xbus.OnBroadcast([this](const XBusMessage& m) {
+            if (std::strcmp(m.service_name_, kService) != 0 || m.opcode_ != static_cast<uint32_t>(NotesOpcode::NoteChanged)) return;
+            load();
+            refreshOpen();
         });
-        hdr->addChild(pin_btn);
+        load();
+    }
 
-        // Color picker (5 small buttons)
-        for (uint8_t ci = 0; ci < 5; ++ci) {
-            auto cb = std::make_shared<ButtonWidget>(kColors[ci].name);
-            cb->setFixedSize(58, 28);
-            float alpha = (*ed_color == ci) ? 1.0f : 0.45f;
-            cb->setBackgroundColor(Color{kColors[ci].r * alpha,
-                                         kColors[ci].g * alpha,
-                                         kColors[ci].b * alpha,
-                                         1.0f});
-            uint8_t idx = ci;
-            cb->onClick([ed_color, rebuild_editor, idx]() {
-                *ed_color = idx;
-                if (*rebuild_editor) (*rebuild_editor)();
-            });
-            hdr->addChild(cb);
-        }
+    // The window's to close: not before everything is saved.
+    void close() {
+        for (const DocPtr& d : unsaved()) save(d);
+        closing_ = true;
+        closeIfSaved();
+    }
 
-        // Spacer
-        auto spacer = std::make_shared<FlexRow>();
-        spacer->setFlexGrow(1.0f);
-        hdr->addChild(spacer);
+private:
+    // ── The list ────────────────────────────────────────────────────────────
+    std::shared_ptr<Widget> buildLeft() {
+        auto left = std::make_shared<FlexColumn>();
+        left->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+        left->setFixedSize(240, 0.0f);
+        left->setPadding(12);
+        left->setGap(8);
+        left->setBackgroundColor(Color{0.12f, 0.12f, 0.12f, 1.0f});
 
-        // Delete button (hidden for unsaved new notes)
-        if (*ed_id != 0) {
-            auto del_btn = std::make_shared<ButtonWidget>("Delete");
-            del_btn->setFixedSize(64, 28);
-            del_btn->setBackgroundColor(Color{0.72f, 0.15f, 0.15f, 1.0f});
-            del_btn->onClick([ed_id, selected_id, notes, rebuild_list,
-                              right_pane, empty_label, rebuild_editor]() {
-                uint32_t del_id = *ed_id;
-                NotesIdRequest req{};
-                req.id_ = del_id;
-                auto* xbus = XApplication::getBus();
-                if (xbus) {
-                    xbus->Call("com.freebsdx.Notes",
-                               static_cast<uint32_t>(NotesOpcode::Delete),
-                               {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
-                               [](const XBusMessage&){});
-                }
-                *ed_id = 0;
-                *selected_id = 0;
-                // Show empty state; list refresh comes via broadcast
-                auto rp = std::static_pointer_cast<FlexColumn>(*right_pane);
-                if (rp) {
-                    rp->clearChildren();
-                    auto lbl = *empty_label;
-                    if (lbl) rp->addChild(lbl);
-                }
-            });
-            hdr->addChild(del_btn);
-        }
+        auto header = std::make_shared<TextWidget>("Notes", 18.0f);
+        header->setFontWeight(700);
+        header->setColor(1.0f, 1.0f, 1.0f, 1.0f);
+        left->addChild(header);
 
-        // Save button
-        auto save_btn = std::make_shared<ButtonWidget>("Save");
-        save_btn->setFixedSize(60, 28);
-        save_btn->setBackgroundColor(Color{0.18f, 0.48f, 0.88f, 1.0f});
-        save_btn->onClick([ed_id, ed_title, ed_body, ed_pinned, ed_color,
-                           selected_id, notes, rebuild_list, rebuild_editor]() {
-            NoteEntry entry{};
-            entry.id_      = *ed_id;
-            entry.pinned_  = *ed_pinned ? 1 : 0;
-            entry.color_   = *ed_color;
-            std::strncpy(entry.title_, ed_title->c_str(), sizeof(entry.title_) - 1);
-            std::strncpy(entry.body_,  ed_body->c_str(),  sizeof(entry.body_)  - 1);
+        auto search = std::make_shared<TextInputWidget>("");
+        search->setPlaceholder("Search…");
+        search->setFixedSize(0.0f, 30);
+        search->setOnChanged([this](const std::string& q) { words_ = q; load(); });
+        left->addChild(search);
 
-            auto* xbus = XApplication::getBus();
-            if (!xbus) return;
-            auto opcode = (*ed_id == 0) ? NotesOpcode::Add : NotesOpcode::Update;
-            xbus->Call("com.freebsdx.Notes",
-                       static_cast<uint32_t>(opcode),
-                       {reinterpret_cast<const uint8_t*>(&entry), sizeof(entry)},
-                       [ed_id, selected_id](const XBusMessage& resp) {
-                           NotesStatusResponse sr{};
-                           std::memcpy(&sr, resp.payload_, sizeof(sr));
-                           if (sr.success_) {
-                               *ed_id      = sr.id_;
-                               *selected_id = sr.id_;
-                           }
-                       });
+        list_ = std::make_shared<FlexColumn>();
+        list_->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
+        list_->setGap(3);
+        auto scroll = std::make_shared<ScrollViewWidget>(list_);
+        scroll->setFlexGrow(1.0f);
+        left->addChild(scroll);
+
+        auto add = std::make_shared<ButtonWidget>("+ New Note");
+        add->setFixedSize(0.0f, 34);
+        add->setBackgroundColor(Color{0.18f, 0.48f, 0.88f, 1.0f});
+        add->onClick([this] { open(std::make_shared<Doc>()); });
+        left->addChild(add);
+        return left;
+    }
+
+    void load() {
+        NotesSearchRequest q{};
+        personal::put(q.query_, words_);
+        // (Answers come in order, so the last one is for what's typed now.)
+        callWithText<NotesStatusResponse>(kService, NotesOpcode::ListAll, q, "", [this](const NotesStatusResponse&, const std::string& text) {
+            notes_.clear();
+            for (const auto& f : personal::readRecords(text)) notes_.push_back(personal::noteFrom(f));
+            showList();
         });
-        hdr->addChild(save_btn);
+    }
 
-        // ── Title input ───────────────────────────────────────────────
-        auto title_input = std::make_shared<TextInputWidget>(*ed_title);
-        title_input->setPlaceholder("Note title…");
-        // A new note: start typing its title straight away (focus stayed on
-        // the "+ New Note" button, and keys went nowhere).
-        if (*ed_id == 0) title_input->setAutofocus(true);
-        title_input->setFixedSize(0.0f, 44);
-        title_input->setPadding(12);
-        title_input->setBackgroundColor(Color{0.12f, 0.12f, 0.12f, 1.0f});
-        title_input->setOnChanged([ed_title](const std::string& t) {
-            *ed_title = t;
-        });
-        rp->addChild(title_input);
-
-        // Thin color accent bar
-        const auto& col = kColors[*ed_color];
-        auto accent_bar = std::make_shared<FlexRow>();
-        accent_bar->setFixedSize(0.0f, 3);
-        accent_bar->setBackgroundColor(Color{col.r, col.g, col.b, 0.85f});
-        rp->addChild(accent_bar);
-
-        // ── Body input (multi-line) ───────────────────────────────────
-        auto body_input = std::make_shared<MultilineTextInputWidget>(*ed_body);
-        // Live count; beyond the limit it says what Save will do, and Save takes
-        // the part that fits (the note travels in one fixed-size message).
-        auto char_count = std::make_shared<TextWidget>("", 11.0f);
-        auto show_count = [char_count](size_t n) {
-            const bool over = n > kBodyLimit;
-            char_count->setText(std::to_string(n) + " / " + std::to_string(kBodyLimit) + " chars" +
-                                (over ? " - the rest won't be saved" : ""));
-            char_count->setColor(over ? Color{0.95f, 0.45f, 0.35f, 1.0f} : Color{0.5f, 0.5f, 0.5f, 1.0f});
-        };
-        show_count(ed_body->size());
-        body_input->setPlaceholder("Start writing…");
-        body_input->setPadding(14);
-        body_input->setBackgroundColor(Color{0.10f, 0.10f, 0.10f, 1.0f});
-        body_input->setOnChanged([ed_body, show_count](const std::string& t) {
-            *ed_body = t;
-            show_count(t.size());
-        });
-
-        auto body_scroll = std::make_shared<ScrollViewWidget>(body_input);
-        body_scroll->setFlexGrow(1.0f);
-        rp->addChild(body_scroll);
-
-        // ── Footer bar (timestamp + char count) ───────────────────────
-        auto footer = std::make_shared<FlexRow>();
-        footer->setFixedSize(0.0f, 32);
-        footer->setPadding(4);
-        footer->setGap(12);
-        footer->setBackgroundColor(Color{0.12f, 0.12f, 0.12f, 1.0f});
-        footer->setCrossAxisAlignment(CrossAxisAlignment::Center);
-        rp->addChild(footer);
-
-        footer->addChild(char_count);
-        footer->addChild(std::make_shared<Spacer>(1, 1, true));
-        auto print_btn = std::make_shared<ButtonWidget>(std::make_shared<TextWidget>("Print", 12.0f), print_note);
-        print_btn->setFixedSize(60, 24);
-        footer->addChild(print_btn);
-    };
-
-    // ══ OPEN NOTE LAMBDA ══════════════════════════════════════════════
-    *open_note = [=](uint32_t id) {
-        *selected_id = id;
-        auto* xbus = XApplication::getBus();
-        if (!xbus) return;
-
-        NotesIdRequest req{};
-        req.id_ = id;
-        xbus->Call("com.freebsdx.Notes",
-                   static_cast<uint32_t>(NotesOpcode::Get),
-                   {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
-                   [ed_id, ed_title, ed_body, ed_pinned, ed_color,
-                    rebuild_editor](const XBusMessage& resp) {
-                       NotesListPage lp{};
-                       std::memcpy(&lp, resp.payload_, sizeof(lp));
-                       if (lp.count_ == 0) return;
-
-                       LocalNote n = fromEntry(lp.entry_);
-                       *ed_id     = n.id;
-                       *ed_title  = n.title;
-                       *ed_body   = n.body;
-                       *ed_pinned = n.pinned;
-                       *ed_color  = n.color;
-                       if (*rebuild_editor) (*rebuild_editor)();
-                   });
-    };
-
-    // ══ NEW NOTE LAMBDA ═══════════════════════════════════════════════
-    *new_note = [=]() {
-        *ed_id     = 0;
-        *ed_title  = "";
-        *ed_body   = "";
-        *ed_pinned = false;
-        *ed_color  = 0;
-        if (*rebuild_editor) (*rebuild_editor)();
-    };
-
-    // ══ REBUILD LIST LAMBDA ═══════════════════════════════════════════
-    *rebuild_list = [=]() {
-        auto lc = std::static_pointer_cast<FlexColumn>(*list_col);
-        if (!lc) return;
-        lc->clearChildren();
-
-        for (const auto& n : *notes) {
+    void showList() {
+        list_->clearChildren();
+        for (const Note& n : notes_) {
             auto row = std::make_shared<FlexRow>();
             row->setFixedSize(0.0f, 56);
             row->setPadding(8);
             row->setGap(8);
             row->setCrossAxisAlignment(CrossAxisAlignment::Center);
+            row->setBackgroundColor(open_ && n.id == open_->note.id ? Color{0.18f, 0.30f, 0.50f, 1.0f} : Color{0.16f, 0.16f, 0.16f, 1.0f});
 
-            // Highlight selected
-            if (n.id == *selected_id)
-                row->setBackgroundColor(Color{0.18f, 0.30f, 0.50f, 1.0f});
-            else
-                row->setBackgroundColor(Color{0.16f, 0.16f, 0.16f, 1.0f});
-
-            // Color indicator dot
             const auto& col = kColors[n.color];
             auto dot = std::make_shared<FlexRow>();
             dot->setFixedSize(6, 36);
             dot->setBackgroundColor(Color{col.r, col.g, col.b, 0.9f});
             row->addChild(dot);
 
-            // Text column: title + preview
-            auto txt_col = std::make_shared<FlexColumn>();
-            txt_col->setFlexGrow(1.0f);
-            txt_col->setGap(3);
-            row->addChild(txt_col);
-
-            std::string title_str = n.pinned ? ("📌 " + n.title) : n.title;
-            if (title_str.empty()) title_str = "(untitled)";
-            auto title_w = std::make_shared<TextWidget>(title_str, 13.0f);
+            auto text = std::make_shared<FlexColumn>();
+            text->setFlexGrow(1.0f);
+            text->setGap(3);
+            row->addChild(text);
+            const std::string title = n.title.empty() ? "(untitled)" : n.title;
+            auto title_w = std::make_shared<TextWidget>(n.pinned ? "📌 " + title : title, 13.0f);
             title_w->setFontWeight(n.pinned ? 600 : 400);
             title_w->setColor(1.0f, 1.0f, 1.0f, 1.0f);
-            txt_col->addChild(title_w);
-
-            std::string preview = bodyPreview(n.body);
-            if (!preview.empty()) {
-                auto prev_w = std::make_shared<TextWidget>(preview, 11.0f);
-                prev_w->setColor(0.6f, 0.6f, 0.6f, 1.0f);
-                txt_col->addChild(prev_w);
+            text->addChild(title_w);
+            if (!n.body.empty()) {
+                auto line = std::make_shared<TextWidget>(n.body.size() > 50 ? personal::cut(n.body, 47) + "…" : n.body, 11.0f);
+                line->setColor(0.6f, 0.6f, 0.6f, 1.0f);
+                text->addChild(line);
             }
-
-            uint32_t nid = n.id;
-            auto note_btn = std::make_shared<ButtonWidget>(row, [nid, open_note]() {
-                if (*open_note) (*open_note)(nid);
-            });
-            lc->addChild(note_btn);
+            list_->addChild(std::make_shared<ButtonWidget>(row, [this, id = n.id] { get(id); }));
         }
-
-        if (notes->empty()) {
-            auto empty = std::make_shared<TextWidget>(
-                search_query->empty() ? "No notes yet" : "No results", 13.0f);
-            empty->setColor(0.45f, 0.45f, 0.45f, 1.0f);
-            empty->setPadding(12);
-            lc->addChild(empty);
+        if (notes_.empty()) {
+            auto none = std::make_shared<TextWidget>(words_.empty() ? "No notes yet" : "No results", 13.0f);
+            none->setColor(0.58f, 0.58f, 0.58f, 1.0f);
+            none->setPadding(12);
+            list_->addChild(none);
         }
-    };
+    }
 
-    // ══ LOAD PAGE LAMBDA ═══════════════════════════════════════════════
-    // A list being fetched page by page when a newer one starts is abandoned:
-    // both would add to `notes`, showing every note twice.
-    auto load_gen = std::make_shared<uint32_t>(0);
-    *load_page = [=](uint32_t page) {
-        auto* xbus = XApplication::getBus();
-        if (!xbus) return;
-        if (page == 0) { ++*load_gen; notes->clear(); }
-        const uint32_t gen = *load_gen;
+    // ── The open note ───────────────────────────────────────────────────────
+    void showNone() {
+        open_.reset();
+        right_->clearChildren();
+        auto hint = std::make_shared<TextWidget>("Select a note or create a new one", 14.0f);
+        hint->setColor(0.58f, 0.58f, 0.58f, 1.0f);
+        hint->setPadding(40);
+        right_->addChild(hint);
+    }
 
-        if (search_query->empty()) {
-            NotesPageRequest req{};
-            req.page_ = page;
-            xbus->Call("com.freebsdx.Notes",
-                       static_cast<uint32_t>(NotesOpcode::List),
-                       {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
-                       [notes, rebuild_list, load_page, load_gen, gen](const XBusMessage& resp) {
-                           if (gen != *load_gen) return;
-                           NotesListPage lp{};
-                           std::memcpy(&lp, resp.payload_, sizeof(lp));
-                           if (lp.count_ > 0) notes->push_back(fromEntry(lp.entry_));
-                           if (*rebuild_list) (*rebuild_list)();
-                           if (lp.has_more_ && *load_page) (*load_page)(lp.page_ + 1);
-                       });
-        } else {
-            NotesSearchRequest req{};
-            req.page_ = page;
-            std::strncpy(req.query_, search_query->c_str(), sizeof(req.query_) - 1);
-            xbus->Call("com.freebsdx.Notes",
-                       static_cast<uint32_t>(NotesOpcode::Search),
-                       {reinterpret_cast<const uint8_t*>(&req), sizeof(req)},
-                       [notes, rebuild_list, load_page, load_gen, gen](const XBusMessage& resp) {
-                           if (gen != *load_gen) return;
-                           NotesListPage lp{};
-                           std::memcpy(&lp, resp.payload_, sizeof(lp));
-                           if (lp.count_ > 0) notes->push_back(fromEntry(lp.entry_));
-                           if (*rebuild_list) (*rebuild_list)();
-                           if (lp.has_more_ && *load_page) (*load_page)(lp.page_ + 1);
-                       });
-        }
-    };
-
-    return XApplication::Run(root_row, "/tmp/freebsdx.sock", false, false,
-        [=](XBusClient& xbus) {
-            XApplication::setTitle("Notes");
-            XApplication::setOnShortcut([print_note](const InputMessage& e) {
-                if (!Print::isShortcut(static_cast<int>(e.type_), e.value_a_, e.value_b_, static_cast<int>(e.modifiers_))) return false;
-                print_note();
-                return true;
-            });
-
-            // Broadcast listener
-            xbus.OnBroadcast([=](const XBusMessage& bcast) {
-                if (std::strcmp(bcast.service_name_, "com.freebsdx.Notes") == 0 &&
-                    bcast.opcode_ == static_cast<uint32_t>(NotesOpcode::NoteChanged)) {
-                    if (*load_page) (*load_page)(0);
-                }
-            });
-
-            // Initial load
-            if (*load_page) (*load_page)(0);
+    void get(uint32_t id) {
+        if (open_ && open_->note.id == id) return;
+        // One that's still on its way to the disk is here, newer than there.
+        for (const DocPtr& d : leaving_) if (d->note.id == id) return open(d);
+        const uint32_t ask = ++asked_;
+        callWithText<NotesStatusResponse>(kService, NotesOpcode::Get, NotesIdRequest{id, {}}, "",
+                                          [this, ask](const NotesStatusResponse&, const std::string& text) {
+            const auto records = personal::readRecords(text);
+            if (ask != asked_ || records.empty()) return;        // (another was clicked since; or it's gone)
+            auto d = std::make_shared<Doc>();
+            d->note = personal::noteFrom(records[0]);
+            open(d);
         });
+    }
+
+    void open(DocPtr d) {
+        ++asked_;
+        if (open_ && open_ != d && worthSaving(*open_)) {
+            leaving_.push_back(open_);
+            save(open_);
+        }
+        std::erase(leaving_, d);
+        open_ = std::move(d);
+        showEditor();
+        showList();
+    }
+
+    // Another program (the desktop's note card, a second window) may have changed the open
+    // note: shown, unless it's being written here.
+    void refreshOpen() {
+        if (!open_ || open_->dirty || open_->saving || !open_->note.id) return;
+        callWithText<NotesStatusResponse>(kService, NotesOpcode::Get, NotesIdRequest{open_->note.id, {}}, "",
+                                          [this, d = open_](const NotesStatusResponse&, const std::string& text) {
+            const auto records = personal::readRecords(text);
+            if (d != open_ || d->dirty || d->saving || records.empty()) return;
+            Note n = personal::noteFrom(records[0]);
+            const bool same = n.title == d->note.title && n.body == d->note.body && n.color == d->note.color && n.pinned == d->note.pinned;
+            d->note = std::move(n);
+            if (!same) showEditor();
+            else showStatus();
+        });
+    }
+
+    void showEditor() {
+        right_->clearChildren();
+
+        auto bar = std::make_shared<FlexRow>();
+        bar->setFixedSize(0.0f, 44);
+        bar->setPadding(8);
+        bar->setGap(8);
+        bar->setBackgroundColor(Color{0.14f, 0.14f, 0.14f, 1.0f});
+        bar->setCrossAxisAlignment(CrossAxisAlignment::Center);
+        right_->addChild(bar);
+
+        pin_label_ = std::make_shared<TextWidget>("", 13.0f);
+        pin_ = std::make_shared<ButtonWidget>(pin_label_, [this] { open_->note.pinned = !open_->note.pinned; changed(); showMarks(); });
+        pin_->setFixedSize(84, 28);
+        bar->addChild(pin_);
+        colors_.clear();
+        for (uint8_t i = 0; i < 5; ++i) {
+            auto c = std::make_shared<ButtonWidget>(kColors[i].name);
+            c->setFixedSize(58, 28);
+            c->onClick([this, i] { open_->note.color = i; changed(); showMarks(); });
+            colors_.push_back(c);
+            bar->addChild(c);
+        }
+        bar->addChild(std::make_shared<Spacer>(1, 1, true));
+        auto del = std::make_shared<ButtonWidget>("Delete");
+        del->setFixedSize(64, 28);
+        del->setBackgroundColor(Color{0.72f, 0.15f, 0.15f, 1.0f});
+        del->onClick([this] { askToDelete(); });
+        bar->addChild(del);
+
+        auto title = std::make_shared<TextInputWidget>(open_->note.title);
+        title->setPlaceholder("Note title…");
+        // A new note: its title can be typed straight away.
+        if (!worthSaving(*open_) && !open_->note.id) title->setAutofocus(true);
+        title->setFixedSize(0.0f, 44);
+        title->setPadding(12);
+        title->setBackgroundColor(Color{0.12f, 0.12f, 0.12f, 1.0f});
+        title->setOnChanged([this](const std::string& t) { open_->note.title = t; changed(); });
+        right_->addChild(title);
+
+        accent_ = std::make_shared<FlexRow>();
+        accent_->setFixedSize(0.0f, 3);
+        right_->addChild(accent_);
+
+        auto body = std::make_shared<MultilineTextInputWidget>(open_->note.body);
+        body->setPlaceholder("Start writing…");
+        body->setPadding(14);
+        body->setBackgroundColor(Color{0.10f, 0.10f, 0.10f, 1.0f});
+        body->setOnChanged([this](const std::string& t) { open_->note.body = t; changed(); });
+        auto scroll = std::make_shared<ScrollViewWidget>(body);
+        scroll->setFlexGrow(1.0f);
+        right_->addChild(scroll);
+
+        auto foot = std::make_shared<FlexRow>();
+        foot->setFixedSize(0.0f, 32);
+        foot->setPadding(4);
+        foot->setGap(12);
+        foot->setBackgroundColor(Color{0.12f, 0.12f, 0.12f, 1.0f});
+        foot->setCrossAxisAlignment(CrossAxisAlignment::Center);
+        count_ = std::make_shared<TextWidget>("", 11.0f);
+        status_ = std::make_shared<TextWidget>("", 11.0f);
+        foot->addChild(count_);
+        foot->addChild(status_);
+        foot->addChild(std::make_shared<Spacer>(1, 1, true));
+        auto print_btn = std::make_shared<ButtonWidget>(std::make_shared<TextWidget>("Print", 12.0f), [this] { print(); });
+        print_btn->setFixedSize(60, 24);
+        foot->addChild(print_btn);
+        right_->addChild(foot);
+        showMarks();
+        showStatus();
+    }
+
+    void showMarks() {
+        const Note& n = open_->note;
+        pin_label_->setText(n.pinned ? "📌 Pinned" : "Pin");
+        pin_->setBackgroundColor(n.pinned ? Color{0.78f, 0.55f, 0.08f, 1.0f} : Color{0.25f, 0.25f, 0.25f, 1.0f});
+        for (size_t i = 0; i < colors_.size(); ++i) {
+            const float a = n.color == i ? 1.0f : 0.45f;
+            colors_[i]->setBackgroundColor(Color{kColors[i].r * a, kColors[i].g * a, kColors[i].b * a, 1.0f});
+        }
+        const auto& c = kColors[n.color];
+        accent_->setBackgroundColor(Color{c.r, c.g, c.b, 0.85f});
+    }
+
+    void showStatus() {
+        const Doc& d = *open_;
+        const bool full = d.note.body.size() > personal::kMostNote;
+        count_->setText(counted(d.note.body) + (full ? " - more than a note can hold: its end won't be saved" : ""));
+        count_->setColor(full ? Color{0.95f, 0.45f, 0.35f, 1.0f} : Color{0.60f, 0.60f, 0.60f, 1.0f});
+        const std::string at = when(d.note.modified);
+        status_->setText(d.failed ? "Couldn't be saved. Is the disk full? Trying again…" : d.dirty || d.saving ? (worthSaving(d) ? "Saving…" : "")
+                         : d.note.id ? "Saved  " + at : "");
+        status_->setColor(d.failed ? Color{0.95f, 0.45f, 0.35f, 1.0f} : Color{0.60f, 0.60f, 0.60f, 1.0f});
+    }
+
+    void print() {
+        if (!open_ || (open_->note.title.empty() && open_->note.body.empty())) return;
+        const std::string name = open_->note.title.empty() ? "Note" : open_->note.title;
+        Print::document(name, {}, [name, body = open_->note.body](const Print::Job& job, std::string& error) {
+            return textPdf(name, body, job.paper, job.range, false, error);
+        });
+    }
+
+    // ── Saving ──────────────────────────────────────────────────────────────
+    // (A new note with nothing in it isn't one yet.)
+    static bool worthSaving(const Doc& d) { return d.dirty && (d.note.id || !d.note.title.empty() || !d.note.body.empty()); }
+
+    void changed() {
+        open_->dirty = true;
+        open_->failed = false;
+        open_->changed = Clock::now();
+        showStatus();
+    }
+
+    std::vector<DocPtr> unsaved() const {
+        std::vector<DocPtr> out;
+        for (const DocPtr& d : leaving_) out.push_back(d);
+        if (open_ && (open_->saving || worthSaving(*open_))) out.push_back(open_);
+        return out;
+    }
+
+    void saveWhatsDue() {
+        const auto now = Clock::now();
+        for (const DocPtr& d : unsaved())
+            if (!d->saving && now - d->changed >= (d->failed ? std::chrono::milliseconds(kAgain) : kPause)) save(d);
+    }
+
+    void save(const DocPtr& d) {
+        if (d->saving || !worthSaving(*d)) return;       // (one at a time: then what's changed since)
+        d->saving = true;
+        d->dirty = false;
+        callWithText<NotesStatusResponse>(kService, d->note.id ? NotesOpcode::Update : NotesOpcode::Add, 0u, personal::writeAll<Note>({d->note}),
+                                          [this, d](const NotesStatusResponse& r, const std::string&) {
+            d->saving = false;
+            d->failed = !r.success_;
+            if (r.success_) {
+                d->note.id = r.id_;
+                d->note.modified = static_cast<uint32_t>(std::time(nullptr));
+                if (d->dirty && d != open_) save(d);
+                if (!d->dirty) std::erase(leaving_, d);
+            } else {
+                d->dirty = true;
+                d->changed = Clock::now();
+                if (!r.id_ && d->note.id) {              // deleted elsewhere: what's written here isn't lost
+                    d->note.id = 0;
+                    d->failed = false;
+                    save(d);
+                } else if (r.id_) d->note.id = r.id_;    // (it's there, but not yet on the disk)
+            }
+            if (d == open_) showStatus();
+            showList();
+            closeIfSaved();
+        });
+    }
+
+    void askToDelete() {
+        const DocPtr d = open_;
+        if (!d->note.id && !worthSaving(*d)) return showNone();
+        Dialog::confirm("Delete this note?", "\"" + (d->note.title.empty() ? std::string("(untitled)") : personal::cut(d->note.title, 60)) + "\" will be gone for good.", "Delete", [this, d] {
+            d->dirty = false;
+            std::erase(leaving_, d);
+            if (d->note.id) callWithText<NotesStatusResponse>(kService, NotesOpcode::Delete, NotesIdRequest{d->note.id, {}}, "", nullptr);
+            if (open_ == d) showNone();
+            load();
+        });
+    }
+
+    void closeIfSaved() {
+        if (!closing_) return;
+        const auto left = unsaved();
+        if (left.empty()) return XApplication::closeWindow();
+        for (const DocPtr& d : left) if (d->saving) return;
+        closing_ = false;
+        Dialog::show("Close without saving?", "What you wrote last couldn't be saved. The disk may be full.",
+                     {{"Keep open", nullptr, true}, {"Close anyway", [] { XApplication::closeWindow(); }, false}});
+    }
+
+    std::vector<Note> notes_;                  // of each body only the line to show
+    std::string words_;
+    DocPtr open_;
+    std::vector<DocPtr> leaving_;              // closed, but not saved yet
+    uint32_t asked_ = 0;
+    bool closing_ = false;
+
+    std::shared_ptr<FlexColumn> list_, right_;
+    std::shared_ptr<ButtonWidget> pin_;
+    std::shared_ptr<TextWidget> pin_label_, count_, status_;
+    std::shared_ptr<FlexRow> accent_;
+    std::vector<std::shared_ptr<ButtonWidget>> colors_;
+};
+
+}  // namespace
+
+int main(int, char**) {
+    static Notes notes;
+    auto root = notes.build();
+    XApplication::setOnCloseRequest([] { notes.close(); });
+    return XApplication::Run(root, "/tmp/freebsdx.sock", false, false, [](XBusClient& xbus) { notes.start(xbus); });
 }
