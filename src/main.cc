@@ -14,6 +14,7 @@
 
 #include "xkit/widget.h"
 #include "xkit/application.h"
+#include "xkit/print.h"
 #include "xkit/xbus_client.h"
 #include "shared/protocol.h"
 #include <memory>
@@ -114,6 +115,14 @@ int main(int /*argc*/, char** /*argv*/) {
     auto ed_body   = std::make_shared<std::string>("");
     auto ed_pinned = std::make_shared<bool>(false);
     auto ed_color  = std::make_shared<uint8_t>(0);
+
+    auto print_note = [ed_title, ed_body]() {
+        if (ed_title->empty() && ed_body->empty()) return;
+        const std::string name = ed_title->empty() ? "Note" : *ed_title;
+        Print::document(name, {}, [name, body = *ed_body](const Print::Job& job, std::string& error) {
+            return textPdf(name, body, job.paper, job.range, false, error);
+        });
+    };
 
     // Widget forward declarations
     auto list_col    = std::make_shared<std::shared_ptr<Widget>>();
@@ -350,14 +359,18 @@ int main(int /*argc*/, char** /*argv*/) {
 
         // ── Footer bar (timestamp + char count) ───────────────────────
         auto footer = std::make_shared<FlexRow>();
-        footer->setFixedSize(0.0f, 28);
-        footer->setPadding(8);
+        footer->setFixedSize(0.0f, 32);
+        footer->setPadding(4);
         footer->setGap(12);
         footer->setBackgroundColor(Color{0.12f, 0.12f, 0.12f, 1.0f});
         footer->setCrossAxisAlignment(CrossAxisAlignment::Center);
         rp->addChild(footer);
 
         footer->addChild(char_count);
+        footer->addChild(std::make_shared<Spacer>(1, 1, true));
+        auto print_btn = std::make_shared<ButtonWidget>(std::make_shared<TextWidget>("Print", 12.0f), print_note);
+        print_btn->setFixedSize(60, 24);
+        footer->addChild(print_btn);
     };
 
     // ══ OPEN NOTE LAMBDA ══════════════════════════════════════════════
@@ -504,6 +517,11 @@ int main(int /*argc*/, char** /*argv*/) {
     return XApplication::Run(root_row, "/tmp/freebsdx.sock", false, false,
         [=](XBusClient& xbus) {
             XApplication::setTitle("Notes");
+            XApplication::setOnShortcut([print_note](const InputMessage& e) {
+                if (!Print::isShortcut(static_cast<int>(e.type_), e.value_a_, e.value_b_, static_cast<int>(e.modifiers_))) return false;
+                print_note();
+                return true;
+            });
 
             // Broadcast listener
             xbus.OnBroadcast([=](const XBusMessage& bcast) {
