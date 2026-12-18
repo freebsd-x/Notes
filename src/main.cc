@@ -23,6 +23,7 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include "shared/icons.h"
 
 using namespace fbx::xkit;
 using namespace fbx::shared;
@@ -86,7 +87,8 @@ public:
 
     void start(XBusClient& xbus, const std::string& what) {
         XApplication::setTitle("Notes");
-        const auto show = [this](const std::string& w) {            // "note:12"
+        const auto show = [this](const std::string& w) {            // "note:12"; "new" (the widgets board)
+            if (w == "new") { open(std::make_shared<Doc>()); return; }
             if (w.starts_with("note:")) get(static_cast<uint32_t>(personal::intOr(std::string_view(w).substr(5), 1, UINT32_MAX, 0)));
         };
         XApplication::setOnOpen(show);
@@ -180,7 +182,7 @@ private:
             text->setGap(3);
             row->addChild(text);
             const std::string title = n.title.empty() ? "(untitled)" : n.title;
-            auto title_w = std::make_shared<TextWidget>(n.pinned ? "📌 " + title : title, 13.0f);
+            auto title_w = std::make_shared<TextWidget>(n.pinned ? ICON_PIN " " + title : title, 13.0f);
             title_w->setFontWeight(n.pinned ? 600 : 400);
             title_w->setColor(1.0f, 1.0f, 1.0f, 1.0f);
             text->addChild(title_w);
@@ -326,7 +328,7 @@ private:
 
     void showMarks() {
         const Note& n = open_->note;
-        pin_label_->setText(n.pinned ? "📌 Pinned" : "Pin");
+        pin_label_->setText(n.pinned ? ICON_PIN " Pinned" : "Pin");
         pin_->setBackgroundColor(n.pinned ? Color{0.78f, 0.55f, 0.08f, 1.0f} : Color{0.25f, 0.25f, 0.25f, 1.0f});
         for (size_t i = 0; i < colors_.size(); ++i) {
             const float a = n.color == i ? 1.0f : 0.45f;
