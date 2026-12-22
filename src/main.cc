@@ -9,6 +9,8 @@
 
 #include "xkit/widget.h"
 #include "xkit/application.h"
+#include "xkit/translator.h"
+#include "xkit/local_time.h"
 #include "xkit/dialog.h"
 #include "xkit/print.h"
 #include "xkit/text_call.h"
@@ -49,6 +51,7 @@ std::string when(uint32_t ts) {
     const std::time_t t = ts;
     std::tm tm{};
     char buf[40] = "";
+    if (ts && ::localtime_r(&t, &tm) && fbx::xkit::korean()) return fbx::xkit::localTime(tm, "", fbx::xkit::kYear | fbx::xkit::kMonthDay | fbx::xkit::kClock, false);
     if (ts && ::localtime_r(&t, &tm)) std::strftime(buf, sizeof(buf), "%b %d, %Y  %H:%M", &tm);
     return buf;
 }
@@ -58,7 +61,7 @@ std::string counted(const std::string& text) {
     for (const char c : text) n += (static_cast<unsigned char>(c) & 0xC0) != 0x80;
     std::string s = std::to_string(n);
     for (size_t at = s.size(); at > 3;) s.insert(at -= 3, ",");
-    return s + (n == 1 ? " character" : " characters");
+    return fbx::xkit::trf(n == 1 ? "{0} character" : "{0} characters", {s});
 }
 
 // A note being written, or still on its way to the disk after another was opened.
@@ -86,7 +89,7 @@ public:
     }
 
     void start(XBusClient& xbus, const std::string& what) {
-        XApplication::setTitle("Notes");
+        XApplication::setTitle(fbx::xkit::tr("Notes"));
         const auto show = [this](const std::string& w) {            // "note:12"; "new" (the widgets board)
             if (w == "new") { open(std::make_shared<Doc>()); return; }
             if (w.starts_with("note:")) get(static_cast<uint32_t>(personal::intOr(std::string_view(w).substr(5), 1, UINT32_MAX, 0)));
@@ -124,13 +127,13 @@ private:
         left->setGap(8);
         left->setBackgroundColor(Color{0.12f, 0.12f, 0.12f, 1.0f});
 
-        auto header = std::make_shared<TextWidget>("Notes", 18.0f);
+        auto header = std::make_shared<TextWidget>(fbx::xkit::tr("Notes"), 18.0f);
         header->setFontWeight(700);
         header->setColor(1.0f, 1.0f, 1.0f, 1.0f);
         left->addChild(header);
 
         auto search = std::make_shared<TextInputWidget>("");
-        search->setPlaceholder("Search…");
+        search->setPlaceholder(fbx::xkit::tr("Search…"));
         search->setFixedSize(0.0f, 30);
         search->setOnChanged([this](const std::string& q) { words_ = q; load(); });
         left->addChild(search);
@@ -142,7 +145,7 @@ private:
         scroll->setFlexGrow(1.0f);
         left->addChild(scroll);
 
-        auto add = std::make_shared<ButtonWidget>("+ New Note");
+        auto add = std::make_shared<ButtonWidget>(fbx::xkit::tr("+ New Note"));
         add->setFixedSize(0.0f, 34);
         add->setBackgroundColor(Color{0.18f, 0.48f, 0.88f, 1.0f});
         add->onClick([this] { open(std::make_shared<Doc>()); });
@@ -181,7 +184,7 @@ private:
             text->setFlexGrow(1.0f);
             text->setGap(3);
             row->addChild(text);
-            const std::string title = n.title.empty() ? "(untitled)" : n.title;
+            const std::string title = n.title.empty() ? fbx::xkit::tr("(untitled)") : n.title;
             auto title_w = std::make_shared<TextWidget>(n.pinned ? ICON_PIN " " + title : title, 13.0f);
             title_w->setFontWeight(n.pinned ? 600 : 400);
             title_w->setColor(1.0f, 1.0f, 1.0f, 1.0f);
@@ -194,7 +197,7 @@ private:
             list_->addChild(std::make_shared<ButtonWidget>(row, [this, id = n.id] { get(id); }));
         }
         if (notes_.empty()) {
-            auto none = std::make_shared<TextWidget>(words_.empty() ? "No notes yet" : "No results", 13.0f);
+            auto none = std::make_shared<TextWidget>(fbx::xkit::tr(words_.empty() ? "No notes yet" : "No results"), 13.0f);
             none->setColor(0.58f, 0.58f, 0.58f, 1.0f);
             none->setPadding(12);
             list_->addChild(none);
@@ -205,7 +208,7 @@ private:
     void showNone() {
         open_.reset();
         right_->clearChildren();
-        auto hint = std::make_shared<TextWidget>("Select a note or create a new one", 14.0f);
+        auto hint = std::make_shared<TextWidget>(fbx::xkit::tr("Select a note or create a new one"), 14.0f);
         hint->setColor(0.58f, 0.58f, 0.58f, 1.0f);
         hint->setPadding(40);
         right_->addChild(hint);
@@ -271,21 +274,21 @@ private:
         bar->addChild(pin_);
         colors_.clear();
         for (uint8_t i = 0; i < 5; ++i) {
-            auto c = std::make_shared<ButtonWidget>(kColors[i].name);
+            auto c = std::make_shared<ButtonWidget>(fbx::xkit::tr(kColors[i].name));
             c->setFixedSize(58, 28);
             c->onClick([this, i] { open_->note.color = i; changed(); showMarks(); });
             colors_.push_back(c);
             bar->addChild(c);
         }
         bar->addChild(std::make_shared<Spacer>(1, 1, true));
-        auto del = std::make_shared<ButtonWidget>("Delete");
+        auto del = std::make_shared<ButtonWidget>(fbx::xkit::tr("Delete"));
         del->setFixedSize(64, 28);
         del->setBackgroundColor(Color{0.72f, 0.15f, 0.15f, 1.0f});
         del->onClick([this] { askToDelete(); });
         bar->addChild(del);
 
         auto title = std::make_shared<TextInputWidget>(open_->note.title);
-        title->setPlaceholder("Note title…");
+        title->setPlaceholder(fbx::xkit::tr("Note title…"));
         // A new note: its title can be typed straight away.
         if (!worthSaving(*open_) && !open_->note.id) title->setAutofocus(true);
         title->setFixedSize(0.0f, 44);
@@ -299,7 +302,7 @@ private:
         right_->addChild(accent_);
 
         auto body = std::make_shared<MultilineTextInputWidget>(open_->note.body);
-        body->setPlaceholder("Start writing…");
+        body->setPlaceholder(fbx::xkit::tr("Start writing…"));
         body->setPadding(14);
         body->setBackgroundColor(Color{0.10f, 0.10f, 0.10f, 1.0f});
         body->setOnChanged([this](const std::string& t) { open_->note.body = t; changed(); });
@@ -318,7 +321,7 @@ private:
         foot->addChild(count_);
         foot->addChild(status_);
         foot->addChild(std::make_shared<Spacer>(1, 1, true));
-        auto print_btn = std::make_shared<ButtonWidget>(std::make_shared<TextWidget>("Print", 12.0f), [this] { print(); });
+        auto print_btn = std::make_shared<ButtonWidget>(std::make_shared<TextWidget>(fbx::xkit::tr("Print"), 12.0f), [this] { print(); });
         print_btn->setFixedSize(60, 24);
         foot->addChild(print_btn);
         right_->addChild(foot);
@@ -328,7 +331,7 @@ private:
 
     void showMarks() {
         const Note& n = open_->note;
-        pin_label_->setText(n.pinned ? ICON_PIN " Pinned" : "Pin");
+        pin_label_->setText(n.pinned ? ICON_PIN " " + fbx::xkit::tr("Pinned") : fbx::xkit::tr("Pin"));
         pin_->setBackgroundColor(n.pinned ? Color{0.78f, 0.55f, 0.08f, 1.0f} : Color{0.25f, 0.25f, 0.25f, 1.0f});
         for (size_t i = 0; i < colors_.size(); ++i) {
             const float a = n.color == i ? 1.0f : 0.45f;
@@ -341,17 +344,17 @@ private:
     void showStatus() {
         const Doc& d = *open_;
         const bool full = d.note.body.size() > personal::kMostNote;
-        count_->setText(counted(d.note.body) + (full ? " - more than a note can hold: its end won't be saved" : ""));
+        count_->setText(counted(d.note.body) + (full ? " - " + fbx::xkit::tr("more than a note can hold: its end won't be saved") : ""));
         count_->setColor(full ? Color{0.95f, 0.45f, 0.35f, 1.0f} : Color{0.60f, 0.60f, 0.60f, 1.0f});
         const std::string at = when(d.note.modified);
-        status_->setText(d.failed ? "Couldn't be saved. Is the disk full? Trying again…" : d.dirty || d.saving ? (worthSaving(d) ? "Saving…" : "")
-                         : d.note.id ? "Saved  " + at : "");
+        status_->setText(d.failed ? fbx::xkit::tr("Couldn't be saved. Is the disk full? Trying again…") : d.dirty || d.saving ? (worthSaving(d) ? fbx::xkit::tr("Saving…") : "")
+                         : d.note.id ? fbx::xkit::tr("Saved") + "  " + at : "");
         status_->setColor(d.failed ? Color{0.95f, 0.45f, 0.35f, 1.0f} : Color{0.60f, 0.60f, 0.60f, 1.0f});
     }
 
     void print() {
         if (!open_ || (open_->note.title.empty() && open_->note.body.empty())) return;
-        const std::string name = open_->note.title.empty() ? "Note" : open_->note.title;
+        const std::string name = open_->note.title.empty() ? fbx::xkit::tr("Note") : open_->note.title;
         Print::document(name, {}, [name, body = open_->note.body](const Print::Job& job, std::string& error) {
             return textPdf(name, body, job.paper, job.range, false, error);
         });
@@ -412,7 +415,7 @@ private:
     void askToDelete() {
         const DocPtr d = open_;
         if (!d->note.id && !worthSaving(*d)) return showNone();
-        Dialog::confirm("Delete this note?", "\"" + (d->note.title.empty() ? std::string("(untitled)") : personal::cut(d->note.title, 60)) + "\" will be gone for good.", "Delete", [this, d] {
+        Dialog::confirm("Delete this note?", fbx::xkit::trf("\"{0}\" will be gone for good.", {d->note.title.empty() ? fbx::xkit::tr("(untitled)") : personal::cut(d->note.title, 60)}), "Delete", [this, d] {
             d->dirty = false;
             std::erase(leaving_, d);
             if (d->note.id) callWithText<NotesStatusResponse>(kService, NotesOpcode::Delete, NotesIdRequest{d->note.id, {}}, "", nullptr);
