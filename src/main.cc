@@ -82,7 +82,7 @@ public:
         right_ = std::make_shared<FlexColumn>();
         right_->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
         right_->setFlexGrow(1.0f);
-        right_->setBackgroundColor(Color{0.10f, 0.10f, 0.10f, 1.0f});
+        right_->setBackgroundColor(ThemeRole::Background);
         root->addChild(right_);
         showNone();
         return root;
@@ -125,16 +125,19 @@ private:
         left->setFixedSize(240, 0.0f);
         left->setPadding(12);
         left->setGap(8);
-        left->setBackgroundColor(Color{0.12f, 0.12f, 0.12f, 1.0f});
+        left->setBackgroundColor(ThemeRole::Surface);
 
-        auto header = std::make_shared<TextWidget>(fbx::xkit::tr("Notes"), 18.0f);
+        auto header = std::make_shared<TextWidget>(fbx::xkit::tr("Notes"), textSize(TextRole::Title));
         header->setFontWeight(700);
-        header->setColor(1.0f, 1.0f, 1.0f, 1.0f);
+        header->setColor(ThemeRole::Text);
         left->addChild(header);
 
         auto search = std::make_shared<TextInputWidget>("");
         search->setPlaceholder(fbx::xkit::tr("Search…"));
         search->setFixedSize(0.0f, 30);
+        search->setPadding(8);
+        search->setBorderRadius(radius::control);
+        search->setBackgroundColor(ThemeRole::Background);   // a field, set into the panel
         search->setOnChanged([this](const std::string& q) { words_ = q; load(); });
         left->addChild(search);
 
@@ -147,7 +150,7 @@ private:
 
         auto add = std::make_shared<ButtonWidget>(fbx::xkit::tr("+ New Note"));
         add->setFixedSize(0.0f, 34);
-        add->setBackgroundColor(Color{0.18f, 0.48f, 0.88f, 1.0f});
+        add->setBackgroundColor(ThemeRole::AccentFill);
         add->onClick([this] { open(std::make_shared<Doc>()); });
         left->addChild(add);
         return left;
@@ -172,7 +175,8 @@ private:
             row->setPadding(8);
             row->setGap(8);
             row->setCrossAxisAlignment(CrossAxisAlignment::Center);
-            row->setBackgroundColor(open_ && n.id == open_->note.id ? Color{0.18f, 0.30f, 0.50f, 1.0f} : Color{0.16f, 0.16f, 0.16f, 1.0f});
+            row->setBackgroundColor(open_ && n.id == open_->note.id ? ThemeRole::AccentSubtle : ThemeRole::SurfaceRaised);
+            row->setBorderRadius(radius::control);
 
             const auto& col = kColors[n.color];
             auto dot = std::make_shared<FlexRow>();
@@ -185,20 +189,20 @@ private:
             text->setGap(3);
             row->addChild(text);
             const std::string title = n.title.empty() ? fbx::xkit::tr("(untitled)") : n.title;
-            auto title_w = std::make_shared<TextWidget>(n.pinned ? ICON_PIN " " + title : title, 13.0f);
+            auto title_w = std::make_shared<TextWidget>(n.pinned ? ICON_PIN " " + title : title, textSize(TextRole::Body));
             title_w->setFontWeight(n.pinned ? 600 : 400);
-            title_w->setColor(1.0f, 1.0f, 1.0f, 1.0f);
+            title_w->setColor(ThemeRole::Text);
             text->addChild(title_w);
             if (!n.body.empty()) {
-                auto line = std::make_shared<TextWidget>(n.body.size() > 50 ? personal::cut(n.body, 47) + "…" : n.body, 11.0f);
-                line->setColor(0.6f, 0.6f, 0.6f, 1.0f);
+                auto line = std::make_shared<TextWidget>(n.body.size() > 50 ? personal::cut(n.body, 47) + "…" : n.body, textSize(TextRole::Caption));
+                line->setColor(ThemeRole::TextSecondary);
                 text->addChild(line);
             }
             list_->addChild(std::make_shared<ButtonWidget>(row, [this, id = n.id] { get(id); }));
         }
         if (notes_.empty()) {
-            auto none = std::make_shared<TextWidget>(fbx::xkit::tr(words_.empty() ? "No notes yet" : "No results"), 13.0f);
-            none->setColor(0.58f, 0.58f, 0.58f, 1.0f);
+            auto none = std::make_shared<TextWidget>(fbx::xkit::tr(words_.empty() ? "No notes yet" : "No results"), textSize(TextRole::Body));
+            none->setColor(ThemeRole::TextSecondary);
             none->setPadding(12);
             list_->addChild(none);
         }
@@ -208,8 +212,8 @@ private:
     void showNone() {
         open_.reset();
         right_->clearChildren();
-        auto hint = std::make_shared<TextWidget>(fbx::xkit::tr("Select a note or create a new one"), 14.0f);
-        hint->setColor(0.58f, 0.58f, 0.58f, 1.0f);
+        auto hint = std::make_shared<TextWidget>(fbx::xkit::tr("Select a note or create a new one"), textSize(TextRole::Subtitle));
+        hint->setColor(ThemeRole::TextSecondary);
         hint->setPadding(40);
         right_->addChild(hint);
     }
@@ -264,11 +268,11 @@ private:
         bar->setFixedSize(0.0f, 44);
         bar->setPadding(8);
         bar->setGap(8);
-        bar->setBackgroundColor(Color{0.14f, 0.14f, 0.14f, 1.0f});
+        bar->setBackgroundColor(ThemeRole::Surface);
         bar->setCrossAxisAlignment(CrossAxisAlignment::Center);
         right_->addChild(bar);
 
-        pin_label_ = std::make_shared<TextWidget>("", 13.0f);
+        pin_label_ = std::make_shared<TextWidget>("", textSize(TextRole::Body));
         pin_ = std::make_shared<ButtonWidget>(pin_label_, [this] { open_->note.pinned = !open_->note.pinned; changed(); showMarks(); });
         pin_->setFixedSize(84, 28);
         bar->addChild(pin_);
@@ -283,7 +287,7 @@ private:
         bar->addChild(std::make_shared<Spacer>(1, 1, true));
         auto del = std::make_shared<ButtonWidget>(fbx::xkit::tr("Delete"));
         del->setFixedSize(64, 28);
-        del->setBackgroundColor(Color{0.72f, 0.15f, 0.15f, 1.0f});
+        del->setBackgroundColor(ThemeRole::DangerFill);
         del->onClick([this] { askToDelete(); });
         bar->addChild(del);
 
@@ -293,7 +297,7 @@ private:
         if (!worthSaving(*open_) && !open_->note.id) title->setAutofocus(true);
         title->setFixedSize(0.0f, 44);
         title->setPadding(12);
-        title->setBackgroundColor(Color{0.12f, 0.12f, 0.12f, 1.0f});
+        title->setBackgroundColor(ThemeRole::Background);
         title->setOnChanged([this](const std::string& t) { open_->note.title = t; changed(); });
         right_->addChild(title);
 
@@ -304,7 +308,7 @@ private:
         auto body = std::make_shared<MultilineTextInputWidget>(open_->note.body);
         body->setPlaceholder(fbx::xkit::tr("Start writing…"));
         body->setPadding(14);
-        body->setBackgroundColor(Color{0.10f, 0.10f, 0.10f, 1.0f});
+        body->setBackgroundColor(ThemeRole::Background);
         body->setOnChanged([this](const std::string& t) { open_->note.body = t; changed(); });
         auto scroll = std::make_shared<ScrollViewWidget>(body);
         scroll->setFlexGrow(1.0f);
@@ -314,14 +318,14 @@ private:
         foot->setFixedSize(0.0f, 32);
         foot->setPadding(4);
         foot->setGap(12);
-        foot->setBackgroundColor(Color{0.12f, 0.12f, 0.12f, 1.0f});
+        foot->setBackgroundColor(ThemeRole::Surface);
         foot->setCrossAxisAlignment(CrossAxisAlignment::Center);
-        count_ = std::make_shared<TextWidget>("", 11.0f);
-        status_ = std::make_shared<TextWidget>("", 11.0f);
+        count_ = std::make_shared<TextWidget>("", textSize(TextRole::Caption));
+        status_ = std::make_shared<TextWidget>("", textSize(TextRole::Caption));
         foot->addChild(count_);
         foot->addChild(status_);
         foot->addChild(std::make_shared<Spacer>(1, 1, true));
-        auto print_btn = std::make_shared<ButtonWidget>(std::make_shared<TextWidget>(fbx::xkit::tr("Print"), 12.0f), [this] { print(); });
+        auto print_btn = std::make_shared<ButtonWidget>(std::make_shared<TextWidget>(fbx::xkit::tr("Print"), textSize(TextRole::Body)), [this] { print(); });
         print_btn->setFixedSize(60, 24);
         foot->addChild(print_btn);
         right_->addChild(foot);
@@ -332,7 +336,7 @@ private:
     void showMarks() {
         const Note& n = open_->note;
         pin_label_->setText(n.pinned ? ICON_PIN " " + fbx::xkit::tr("Pinned") : fbx::xkit::tr("Pin"));
-        pin_->setBackgroundColor(n.pinned ? Color{0.78f, 0.55f, 0.08f, 1.0f} : Color{0.25f, 0.25f, 0.25f, 1.0f});
+        pin_->setBackgroundColor(n.pinned ? ThemeRole::Warning : ThemeRole::SurfaceRaised);
         for (size_t i = 0; i < colors_.size(); ++i) {
             const float a = n.color == i ? 1.0f : 0.45f;
             colors_[i]->setBackgroundColor(Color{kColors[i].r * a, kColors[i].g * a, kColors[i].b * a, 1.0f});
@@ -345,11 +349,11 @@ private:
         const Doc& d = *open_;
         const bool full = d.note.body.size() > personal::kMostNote;
         count_->setText(counted(d.note.body) + (full ? " - " + fbx::xkit::tr("more than a note can hold: its end won't be saved") : ""));
-        count_->setColor(full ? Color{0.95f, 0.45f, 0.35f, 1.0f} : Color{0.60f, 0.60f, 0.60f, 1.0f});
+        count_->setColor(full ? ThemeRole::Danger : ThemeRole::TextSecondary);
         const std::string at = when(d.note.modified);
         status_->setText(d.failed ? fbx::xkit::tr("Couldn't be saved. Is the disk full? Trying again…") : d.dirty || d.saving ? (worthSaving(d) ? fbx::xkit::tr("Saving…") : "")
                          : d.note.id ? fbx::xkit::tr("Saved") + "  " + at : "");
-        status_->setColor(d.failed ? Color{0.95f, 0.45f, 0.35f, 1.0f} : Color{0.60f, 0.60f, 0.60f, 1.0f});
+        status_->setColor(d.failed ? ThemeRole::Danger : ThemeRole::TextSecondary);
     }
 
     void print() {
