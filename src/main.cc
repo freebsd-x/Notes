@@ -160,7 +160,8 @@ private:
         NotesSearchRequest q{};
         personal::put(q.query_, words_);
         // (Answers come in order, so the last one is for what's typed now.)
-        callWithText<NotesStatusResponse>(kService, NotesOpcode::ListAll, q, "", [this](const NotesStatusResponse&, const std::string& text) {
+        callWithText<NotesStatusResponse>(kService, NotesOpcode::ListAll, q, "", [this](const NotesStatusResponse& r, const std::string& text) {
+            if (!r.success_) return;                         // (what's shown stays; NoteChanged comes when they can be read again)
             notes_.clear();
             for (const auto& f : personal::readRecords(text)) notes_.push_back(personal::noteFrom(f));
             showList();
