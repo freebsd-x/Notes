@@ -142,6 +142,7 @@ private:
         left->addChild(search);
 
         list_ = std::make_shared<FlexColumn>();
+        list_->setArrowKeys(true);
         list_->setCrossAxisAlignment(CrossAxisAlignment::Stretch);
         list_->setGap(3);
         auto scroll = std::make_shared<ScrollViewWidget>(list_);
@@ -199,7 +200,10 @@ private:
                 line->setColor(ThemeRole::TextSecondary);
                 text->addChild(line);
             }
-            list_->addChild(std::make_shared<ButtonWidget>(row, [this, id = n.id] { get(id); }));
+            auto b = std::make_shared<ButtonWidget>(row, [this, id = n.id] { get(id); });
+            b->setKey(std::to_string(n.id));
+            b->setChosen(open_ && n.id == open_->note.id);
+            list_->addChild(b);
         }
         if (notes_.empty()) {
             auto none = std::make_shared<TextWidget>(fbx::xkit::tr(words_.empty() ? "No notes yet" : "No results"), textSize(TextRole::Body));
