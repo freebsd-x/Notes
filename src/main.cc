@@ -67,7 +67,7 @@ std::string counted(const std::string& text) {
 // A note being written, or still on its way to the disk after another was opened.
 struct Doc {
     Note note;
-    bool dirty = false, saving = false, failed = false;
+    bool dirty = false, saving = false, failed = false, deleted = false;
     Clock::time_point changed{};
 };
 using DocPtr = std::shared_ptr<Doc>;
@@ -400,6 +400,10 @@ private:
         callWithText<NotesStatusResponse>(kService, d->note.id ? NotesOpcode::Update : NotesOpcode::Add, 0u, personal::writeAll<Note>({d->note}),
                                           [this, d](const NotesStatusResponse& r, const std::string&) {
             d->saving = false;
+            if (d->deleted) {                            // (while it was on its way there: a new one has its number only now)
+                if (r.id_) callWithText<NotesStatusResponse>(kService, NotesOpcode::Delete, NotesIdRequest{r.id_, {}}, "", nullptr);
+                return closeIfSaved();
+            }
             d->failed = !r.success_;
             if (r.success_) {
                 d->note.id = r.id_;
@@ -427,7 +431,8 @@ private:
         Dialog::confirm("Delete this note?", fbx::xkit::trf("\"{0}\" will be gone for good.", {d->note.title.empty() ? fbx::xkit::tr("(untitled)") : personal::cut(d->note.title, 60)}), "Delete", [this, d] {
             d->dirty = false;
             std::erase(leaving_, d);
-            if (d->note.id) callWithText<NotesStatusResponse>(kService, NotesOpcode::Delete, NotesIdRequest{d->note.id, {}}, "", nullptr);
+            if (d->saving) d->deleted = true;
+            else if (d->note.id) callWithText<NotesStatusResponse>(kService, NotesOpcode::Delete, NotesIdRequest{d->note.id, {}}, "", nullptr);
             if (open_ == d) showNone();
             load();
         });
