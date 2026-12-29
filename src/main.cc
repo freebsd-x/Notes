@@ -8,6 +8,7 @@
 // (com.freebsdx.Notes), so the app needs no files.
 
 #include "xkit/widget.h"
+#include "xkit/clock_text.h"
 #include "xkit/application.h"
 #include "xkit/translator.h"
 #include "xkit/local_time.h"
@@ -51,9 +52,9 @@ std::string when(uint32_t ts) {
     const std::time_t t = ts;
     std::tm tm{};
     char buf[40] = "";
-    if (ts && ::localtime_r(&t, &tm) && fbx::xkit::korean()) return fbx::xkit::localTime(tm, "", fbx::xkit::kYear | fbx::xkit::kMonthDay | fbx::xkit::kClock, false);
-    if (ts && ::localtime_r(&t, &tm)) std::strftime(buf, sizeof(buf), "%b %d, %Y  %H:%M", &tm);
-    return buf;
+    if (ts && ::localtime_r(&t, &tm) && fbx::xkit::korean()) return fbx::xkit::localTime(tm, "", fbx::xkit::kYear | fbx::xkit::kMonthDay | fbx::xkit::kClock, XApplication::hour12());
+    if (ts && ::localtime_r(&t, &tm)) std::strftime(buf, sizeof(buf), "%b %d, %Y  ", &tm);
+    return buf[0] ? buf + fbx::xkit::clockText(tm.tm_hour * 60 + tm.tm_min, XApplication::hour12()) : "";
 }
 
 std::string counted(const std::string& text) {
