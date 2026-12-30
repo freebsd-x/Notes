@@ -241,7 +241,8 @@ private:
 
     void open(DocPtr d) {
         ++asked_;
-        if (open_ && open_ != d && worthSaving(*open_)) {
+        // (One on its way to the disk as well: if it can't be saved, it's tried again.)
+        if (open_ && open_ != d && (open_->saving || worthSaving(*open_))) {
             leaving_.push_back(open_);
             save(open_);
         }
