@@ -37,6 +37,7 @@ namespace {
 constexpr const char* kService = "com.freebsdx.Notes";
 using Clock = std::chrono::steady_clock;
 constexpr auto kPause = std::chrono::milliseconds(800);     // without typing, then it's saved
+constexpr auto kLongest = std::chrono::seconds(4);          // typing on without one, it's saved as well
 constexpr auto kAgain = std::chrono::seconds(5);            // after it couldn't be
 
 struct ColorDef { float r, g, b; const char* name; };
@@ -69,7 +70,7 @@ std::string counted(const std::string& text) {
 struct Doc {
     Note note;
     bool dirty = false, saving = false, failed = false, deleted = false;
-    Clock::time_point changed{};
+    Clock::time_point changed{}, since{};              // the last change, and the first that isn't saved
 };
 using DocPtr = std::shared_ptr<Doc>;
 
@@ -116,6 +117,15 @@ public:
         for (const DocPtr& d : unsaved()) save(d);
         closing_ = true;
         closeIfSaved();
+    }
+
+    // Ended from outside: what isn't saved is sent, with no one left to hear how it went. (One
+    // that's being added has no number yet: sent again it would be there twice.)
+    void ending() {
+        for (const DocPtr& d : unsaved()) {
+            if (d->saving && d->note.id) d->saving = false;
+            save(d);
+        }
     }
 
 private:
@@ -376,9 +386,9 @@ private:
     static bool worthSaving(const Doc& d) { return d.dirty && (d.note.id || !d.note.title.empty() || !d.note.body.empty()); }
 
     void changed() {
-        open_->dirty = true;
-        open_->failed = false;
         open_->changed = Clock::now();
+        if (!std::exchange(open_->dirty, true)) open_->since = open_->changed;
+        open_->failed = false;
         showStatus();
     }
 
@@ -392,7 +402,7 @@ private:
     void saveWhatsDue() {
         const auto now = Clock::now();
         for (const DocPtr& d : unsaved())
-            if (!d->saving && now - d->changed >= (d->failed ? std::chrono::milliseconds(kAgain) : kPause)) save(d);
+            if (!d->saving && (now - d->changed >= (d->failed ? std::chrono::milliseconds(kAgain) : kPause) || (!d->failed && now - d->since >= kLongest))) save(d);
     }
 
     void save(const DocPtr& d) {
@@ -472,5 +482,6 @@ int main(int argc, char** argv) {
     static Notes notes;
     auto root = notes.build();
     XApplication::setOnCloseRequest([] { notes.close(); });
+    XApplication::setOnEnding([] { notes.ending(); });
     return XApplication::Run(root, "/tmp/freebsdx.sock", false, false, [open](XBusClient& xbus) { notes.start(xbus, open); });
 }
